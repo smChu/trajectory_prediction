@@ -141,7 +141,46 @@ We report the following metrics over valid 12-frame prediction windows:
 | **Processing FPS** | End-to-end video processing speed. |
 | **Predictor latency** | EKF update and future prediction time, excluding detection, tracking, and rendering. |
 
-A linear extrapolation baseline is provided for comparison. For multi-recording experiments, prepare independent splits and run:
+### Results: Linear vs. EKF
+
+Prediction accuracy was evaluated on **29 VIRAT Scene 0102 validation videos**, using the same **7,593 matched prediction windows** for both methods. Each window forecasts 12 frames (approximately 0.50 seconds). Linear extrapolation and the adaptive EKF with motion reacquisition were compared using the same saved DeepSORT observations and ground-truth associations. Distances are in **scene units**, not verified meters.
+
+| Metric | Linear | EKF | EKF change |
+| --- | ---: | ---: | ---: |
+| ADE ↓ | 0.641423 | **0.635729** | 0.89% lower |
+| FDE ↓ | 0.732089 | **0.707419** | 3.37% lower |
+
+![Mean prediction error by future frame for Linear and EKF](docs/03_horizon_error_zoomed.png)
+
+Each point is the mean position error at that future frame over the same 7,593 windows. **Linear has lower mean error for frames 1–5, while EKF has lower mean error for frames 6–12.** At frame 12, the mean errors are 0.7321 for Linear and 0.7074 for EKF. The vertical axis is zoomed to 0.55–0.78 scene units. This comparison describes averages within the measured 0.50-second horizon; it does not establish the ordering for every individual trajectory or beyond that horizon. The [per-frame data](docs/horizon_error.csv) are included.
+
+### Processing speed and predictor latency
+
+The following performance measurements use **two representative videos**, with each method run twice per video; they are not measured over all 29 validation videos. FPS is total measured frames divided by total elapsed time, excluding the first 10 frames of each run.
+
+| Metric | Linear | EKF |
+| --- | ---: | ---: |
+| Combined processing FPS ↑ | **44.11** | 34.78 |
+| Crowded video predictor latency: mean / P95 (ms) ↓ | **0.340 / 0.471** | 6.500 / 9.132 |
+| Less-crowded video predictor latency: mean / P95 (ms) ↓ | **0.270 / 0.534** | 3.515 / 6.325 |
+| Crowded video miss rate (%, FDE > 1.0) ↓ | 23.16 | **23.04** |
+| Less-crowded video miss rate (%, FDE > 1.0) ↓ | 10.14 | 10.14 |
+
+Miss rate uses an example threshold of 1.0 scene units. The crowded and less-crowded videos contain 790 and 69 distinct matched evaluation windows, respectively; repeats do not increase the sample count. Predictor latency measures state/history updates and future predictions for all active IDs per video frame, on matched frames with the same prediction-ready ID set. It excludes detection, tracking, and rendering. FPS includes detection, tracking, prediction, GT evaluation, trajectory overlays, state logs, and observation exports, with the GUI and video saving disabled.
+
+Measurements used an NVIDIA GeForce RTX 3050 Ti Laptop GPU (4 GB), Intel Core i5-12500H, and YOLO26s at input size 960; the predictors ran on the CPU. Validation data were used during model development. Test-set accuracy was not remeasured after motion reacquisition was introduced.
+
+### Dataset pipeline improvements
+
+The default `--pipeline-detection` overlaps detection of the next frame with CPU processing of the current frame while preserving frame order. Trajectory rendering is cached, hidden uncertainty ellipses are not drawn, and state logs are grouped by frame. Use `--no-pipeline-detection` for sequential processing, `--draw-uncertainty` to show ellipses, or `--no-log-state` to disable state logs.
+
+In a separate before/after benchmark with two videos and two runs per condition, processing improved from 17.11 to 31.44 FPS for the crowded video and from 28.71 to 55.34 FPS for the less-crowded video. Observations, forecast coordinates, ADE, and FDE were unchanged. These measurements included GT evaluation, trajectory drawing, logs, and observation exports, with GUI and video saving disabled; they do not represent full-dataset throughput.
+
+Motion reacquisition improved validation ADE from 0.643869 to 0.635729 and FDE from 0.719780 to 0.707419 on the same 7,593 windows. To reproduce the earlier full EKF behavior, combine `--ekf-forecast-mode legacy` with `--no-ekf-motion-reacquisition`. See [the dataset evaluation guide](src/dataset/EVALUATION.md) for details.
+
+### Dataset splits
+
+For multi-recording experiments, prepare independent splits and run:
 
 ```bash
 python src/evaluate.py --prepare-split --all-scenes
@@ -156,15 +195,17 @@ python src/evaluate.py --split test --device 0
 ```text
 src/
 ├── tracking system.py   # Main entry point
-├── track.py             # Video processing and evaluation pipeline
+├── track.py             # Compatibility entry point
 ├── tracking_core.py     # YOLO26s / MARS / DeepSORT integration
 ├── ekf.py               # EKF state estimation and forecasting
-├── homography.py        # Image-to-ground coordinate transformation
-├── forecast.py          # Trajectory visualization and GT association
-├── estimate_r.py        # Offline observation-noise calibration
-├── evaluate.py          # ADE/FDE and dataset split evaluation
-├── latency.py           # Prediction latency measurement
-└── test_*.py            # Unit tests
+├── forecast_motion.py   # Adaptive forecasts and motion reacquisition
+├── linear.py            # Linear prediction baseline
+└── dataset/             # Dataset tracking, calibration, evaluation, and tests
+    ├── track.py
+    ├── pipeline.py      # Ordered detection pipeline
+    ├── EVALUATION.md
+    └── test_*.py
+docs/                    # Evaluation graph and underlying data
 ```
 
 ## References

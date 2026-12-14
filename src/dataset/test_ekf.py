@@ -8,8 +8,8 @@ import cv2
 import numpy as np
 
 from src.ekf import PedestrianEKF, TrackEKFs, transition, transition_jacobian, wrap_angle
-from src.estimate_r import iou_matrix, unambiguous_matches
-from src.forecast import (CHI2_95_2D, GT_COLOR, ForecastComparison, GroundTruthAssociation,
+from src.dataset.estimate_r import iou_matrix, unambiguous_matches
+from src.dataset.forecast import (CHI2_95_2D, GT_COLOR, ForecastComparison, GroundTruthAssociation,
                       collect_forecasts, draw_forecasts, draw_gt_paths,
                       ground_to_pixels, project_ellipse, uncertainty_ellipse)
 
@@ -373,7 +373,7 @@ class ComparisonTests(unittest.TestCase):
         comparison.step(102, [], [], {})
         snapshots = comparison.step(103, [], [self.target(103)], {})
         image = np.zeros((240, 320, 3), dtype=np.uint8)
-        with patch("src.forecast.cv2.polylines", wraps=cv2.polylines) as lines:
+        with patch("src.dataset.forecast.cv2.polylines", wraps=cv2.polylines) as lines:
             counts = draw_gt_paths(image, snapshots)
         self.assertEqual(counts, {"gt_points": 3, "gt_segments": 1})
         self.assertEqual(lines.call_count, 1)
@@ -507,9 +507,8 @@ class EllipseTests(unittest.TestCase):
         counts = draw_forecasts(frame, [packet], np.eye(3), 48, 1)
         self.assertEqual({k: v for k, v in counts.items() if k != "ellipses"},
                          {"tracks": 1, "predictions": 12, "skipped_ellipses": 0})
-        # The user can comment out the two ellipse drawing/counting lines.
-        # Geometry is still checked by the covariance/projection tests above.
-        self.assertIn(counts["ellipses"], (0, 12))
+        # Hidden contours do not require boundary computation.
+        self.assertEqual(counts["ellipses"], 0)
         self.assertFalse(np.any(np.all(frame == [255, 255, 0], axis=2)))
         self.assertTrue(np.any(np.all(frame == [0, 255, 255], axis=2)))
         self.assertGreater(np.count_nonzero(frame), 0)

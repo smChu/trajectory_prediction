@@ -3,6 +3,7 @@
 from collections import deque
 from copy import deepcopy
 from pathlib import Path
+import json
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -10,10 +11,12 @@ from unittest.mock import patch
 
 import numpy as np
 
-from src.evaluate import (QuantitativeEvaluation, FrameProcessingSpeed,
+from src.dataset.evaluate import (QuantitativeEvaluation, FrameProcessingSpeed,
                                   processing_speed_summary, prepare_split, save_json,
-                                  split_groups, window_summary)
-from src.homography import scene_from_source
+                                  run_batch, split_groups, window_summary)
+from src.dataset.estimate_r import sha256
+from src.ekf import DEFAULT_Q
+from src.dataset.homography import scene_from_source
 
 
 class EvaluationTests(unittest.TestCase):
@@ -125,7 +128,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(evaluator.overlay_metrics(), expected)
 
     def test_overlay_excludes_unmatched_gt_and_clips_small_images(self):
-        from src.forecast import draw_performance_metrics
+        from src.dataset.forecast import draw_performance_metrics
         evaluator, packet, manager = self.fixture()
         packet["gt_id"] = None
         self.start(evaluator, packet, manager)
@@ -196,10 +199,10 @@ class EvaluationTests(unittest.TestCase):
                 return {}, {"sha256": "verified"}
 
             cap = SimpleNamespace(get=lambda property: 100, release=lambda: None)
-            with patch("src.evaluate.ROOT", root), patch("src.evaluate.default_calibration_path", return_value=calibration), \
-                    patch("src.evaluate.load_r_calibration", side_effect=load_calibration), \
-                    patch("src.evaluate.load_gt", side_effect=load_annotation), \
-                    patch("src.evaluate.cv2.VideoCapture", return_value=cap):
+            with patch("src.dataset.evaluate.ROOT", root), patch("src.dataset.evaluate.default_calibration_path", return_value=calibration), \
+                    patch("src.dataset.evaluate.load_r_calibration", side_effect=load_calibration), \
+                    patch("src.dataset.evaluate.load_gt", side_effect=load_annotation), \
+                    patch("src.dataset.evaluate.cv2.VideoCapture", return_value=cap):
                 manifest = prepare_split(root / "split.json", all_scenes=True)
             self.assertEqual(len(manifest["videos"]), 3)
             self.assertEqual({e["split"] for e in manifest["videos"] if e["scene"] == "0500"}, {"calibration"})
@@ -214,6 +217,47 @@ class EvaluationTests(unittest.TestCase):
             save_json(path, window_summary([]))
             self.assertIn('null', path.read_text())
             with self.assertRaises(FileExistsError): save_json(path, {})
+
+    def test_batch_uses_selected_model_and_manifest_r_and_rejects_mismatched_detector(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "yolo26x.pt"; model.write_bytes(b"X")
+            other = root / "yolo26s.pt"; other.write_bytes(b"S")
+            video = root / "VIRAT_S_010202_00_000000_000100.mp4"; video.write_bytes(b"video")
+            annotation = root / "Resources/annotations" / f"{video.stem}.viratdata.objects.txt"
+            annotation.parent.mkdir(parents=True); annotation.write_text("GT")
+            calibration = root / "custom_r.json"
+            config = lambda source, selected_model, mars, imgsz: {
+                "model_sha256": sha256(selected_model), "imgsz": imgsz, "nms_iou": .65}
+            calibration.write_text(json.dumps({
+                "schema": 1, "configuration": config(video, model, None, 960),
+                "source": "VIRAT_S_010201_00_000000_000053.mp4", "r_diagonal": [1., 1.]}))
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "calibrations": {"0102": {"path": calibration.name,
+                    "sha256": sha256(calibration), "reserved_group": "010201"}},
+                "videos": [{"source": video.name, "scene": "0102", "group": "010202",
+                    "split": "validation", "video_bytes": video.stat().st_size,
+                    "annotation_sha256": sha256(annotation)}]}))
+            args = SimpleNamespace(manifest=manifest, split="validation", limit_per_scene=None,
+                                   model=model, imgsz=960, device="0", ekf_forecast_mode="adaptive",
+                                   ekf_motion_reacquisition=True, pipeline_detection=True,
+                                   log_state=True, draw_uncertainty=False, ekf_q=DEFAULT_Q)
+            with patch("src.dataset.evaluate.ROOT", root), \
+                    patch("src.dataset.estimate_r.configuration", side_effect=config), \
+                    patch("src.dataset.evaluate.subprocess.run", side_effect=RuntimeError("stop-before-GPU")) as launch:
+                with self.assertRaisesRegex(RuntimeError, "stop-before-GPU"):
+                    run_batch(args)
+                command = launch.call_args.args[0]
+                self.assertEqual(command[command.index("--model") + 1], str(model))
+                self.assertEqual(command[command.index("--imgsz") + 1], "960")
+                self.assertEqual(command[command.index("--r-calibration") + 1], str(calibration))
+                launch.reset_mock()
+                for selected_model, imgsz in [(other, 960), (model, 640)]:
+                    args.model, args.imgsz = selected_model, imgsz
+                    with self.assertRaisesRegex(ValueError, "R calibration does not match"):
+                        run_batch(args)
+                launch.assert_not_called()
 
 
 if __name__ == "__main__":
